@@ -1,0 +1,456 @@
+name: Build munch Kernel (BakaSU + SUSFS 2.3.0 + KPM)
+
+# POCO F4 / Redmi K40S (munch) · HyperOS/MIUI
+# 基线: NKRLabs/kernel_xiaomi_sm8250_mod @ android15-lineage22-mod (4.19.325)
+# Root: BakaSU (main, manual hook)  SUSFS: v2.3.0 (4.19 修复版)  KPM: patch_linux 注入
+#
+# 流水线要点（每一步都是必需的，顺序不能换）:
+#   1. clone 内核 -> 2. 回滚 SUSFS 1.5.7 污染 -> 3. 接入 BakaSU
+#   4. 打 SUSFS 2.3.0 4.19 补丁 -> 5. 改造 hook 为 BakaSU manual hook
+#   6. 补 BakaSU 缺的 2 个 susfs 符号 -> 7. defconfig -> 8. 编译
+#   9. patch_linux 注入 KPM -> 10. AnyKernel3 打包
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_localversion:
+        description: '内核版本后缀'
+        required: false
+        default: '-NKR-Munch+'
+      enable_kpm:
+        description: '注入 KPM (patch_linux) —— 警告：4.19 上用 patch_linux 改 Image 入口会导致无法开机，仅在明确需要时开启'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  ARCH: arm64
+  SUBARCH: arm64
+  KBUILD_BUILD_USER: C1927653
+  KBUILD_BUILD_HOST: github-actions
+  KBUILD_BUILD_TIMESTAMP: "Wed Apr 9 13:36:00 UTC 2025"
+  KERNEL_LOCALVERSION: ${{ github.event.inputs.kernel_localversion || '-NKR-Munch+' }}
+  TZ: Asia/Shanghai
+  KERNEL_REPO: https://github.com/NKRLabs/kernel_xiaomi_sm8250_mod
+  KERNEL_BRANCH: android15-lineage22-mod
+  DEVICE: munch
+  # SUSFS 2.3.0 的 4.19 修复版（JackA1ltman/NonGKI_Kernel_Build_2nd，commit 锁定）
+  SUSFS_PATCH_SHA: 732feefc0d4132bc313d39d7a511b9b7bbe51ddb
+  KPM_PATCH_URL: https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU_patch/main/kpm/patch_linux
+  CACHE_REV: v1-bakasu-susfs230
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 清理磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git curl wget bison flex zip unzip bc cpio rsync \
+            libssl-dev libelf-dev lz4 python-is-python3 ccache patch \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          ccache --version | head -1
+
+      - name: 工具链 (proton-clang 20210522)
+        run: |
+          set -eo pipefail
+          mkdir -p "$HOME/proton-clang"
+          cd "$HOME/proton-clang"
+          [ -d proton-clang-20210522 ] || {
+            wget -q https://github.com/kdrag0n/proton-clang/archive/refs/tags/20210522.zip
+            unzip -q 20210522.zip && rm -f 20210522.zip
+          }
+          TC="$HOME/proton-clang/proton-clang-20210522/bin"
+          echo "$TC" >> "$GITHUB_PATH"
+          export PATH="$TC:$PATH"
+          clang --version | head -1
+
+      - name: 缓存内核源码
+        id: ksrc-cache
+        uses: actions/cache@v4
+        with:
+          path: kernel_source
+          key: ksrc-sm8250-${{ env.KERNEL_BRANCH }}-${{ env.CACHE_REV }}
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-munch-${{ env.CACHE_REV }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-munch-${{ env.CACHE_REV }}-
+
+      # 失败时也保存 ccache，下次续跑不用从头编译
+      - name: 保存 ccache (即使失败)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-munch-${{ env.CACHE_REV }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 拉取内核源码
+        run: |
+          set -eo pipefail
+          if [ ! -d kernel_source/.git ]; then
+            git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel_source
+          fi
+          cd kernel_source
+          git reset --hard -q
+          git clean -xdfq -e out
+          git log -1 --format='source: %h %s'
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' Makefile
+          test -f arch/arm64/configs/${DEVICE}_defconfig
+          test -d techpack/display
+
+      - name: 剥离 SUSFS 1.5.7 内联代码
+        working-directory: kernel_source
+        run: |
+          # 只删被 CONFIG_KSU_SUSFS* 宏包住的块，保留上游修复。
+          # 整份回滚会删掉 fs/super.c / mm/memory.c / kernel/kallsyms.c 上的
+          # CFI 符号清理与 ASB 安全修复 → 第一屏无限重启。
+          python3 "$GITHUB_WORKSPACE/scripts/strip_susfs.py" .
+
+          # 1.5.7 的实现文件由 2.3.0 补丁重新生成
+          rm -f fs/susfs.c fs/sus_su.c \
+                include/linux/susfs.h include/linux/susfs_def.h include/linux/sus_su.h
+          rm -f fs/dcache.c.orig fs/namei.c.orig fs/namespace.c.orig
+
+          echo "=== 校验：不应残留 SUSFS 引用 ==="
+          if grep -rn 'CONFIG_KSU_SUSFS\|susfs_task_state' \
+               fs/dcache.c fs/namei.c fs/namespace.c fs/stat.c fs/readdir.c \
+               include/linux/sched.h kernel/sys.c 2>/dev/null; then
+            echo "::error::SUSFS 1.5.7 剥离不完整"
+            exit 1
+          fi
+          echo "[OK] 剥离完成，上游修复保留"
+
+          echo "=== 关键文件行数（应保持 tip 值） ==="
+          for f in fs/namespace.c fs/namei.c fs/dcache.c kernel/kallsyms.c; do
+            printf '  %-24s %5s lines\n' "$f" "$(wc -l < "$f")"
+          done
+
+      - name: 接入 BakaSU
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          rm -rf KernelSU drivers/kernelsu
+          git clone --depth=1 https://github.com/Baka-SU/BakaSU KernelSU
+          git -C KernelSU log -1 --format='BakaSU: %h %s'
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig
+
+          # drivers/Makefile 挂载
+          grep -q 'kernelsu' drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          # drivers/Kconfig source
+          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
+            sed -i 's|^endmenu$|source "drivers/kernelsu/Kconfig"\n\nendmenu|' drivers/Kconfig
+          fi
+          grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
+
+      - name: 打 SUSFS 2.3.0 (4.19 修复版)
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          curl -fsSL --retry 3 --max-time 90 \
+            "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/${SUSFS_PATCH_SHA}/Patches/Patch/susfs_patch_to_4.19.patch" \
+            -o /tmp/susfs230.patch
+          head -3 /tmp/susfs230.patch
+          grep -m1 'SUSFS_VERSION "v' /tmp/susfs230.patch || true
+
+          set +e
+          patch -p1 -N --forward --fuzz=3 < /tmp/susfs230.patch 2>&1 | tee /tmp/susfs-patch.log
+          PRC=${PIPESTATUS[0]}
+          set -e
+          REJ=$(find . -name '*.rej' | wc -l)
+          if [ "$PRC" -ne 0 ] || [ "$REJ" -ne 0 ]; then
+            echo "::error::SUSFS 补丁失败 rc=$PRC rejects=$REJ"
+            find . -name '*.rej' | while read -r r; do echo "--- $r"; head -30 "$r"; done
+            exit 1
+          fi
+          grep -m1 'SUSFS_VERSION' include/linux/susfs.h
+          grep -n 'susfs.o' fs/Makefile
+
+      - name: 改造为 BakaSU manual hook
+        working-directory: kernel_source
+        run: python3 "$GITHUB_WORKSPACE/scripts/patch_bakasu_hooks.py" .
+
+      - name: 补 BakaSU 缺的 susfs 符号
+        working-directory: kernel_source
+        run: python3 "$GITHUB_WORKSPACE/scripts/susfs_compat.py" .
+
+      - name: MIUI/HyperOS 面板 DTS 适配
+        working-directory: kernel_source
+        run: |
+          D=arch/arm64/boot/dts/vendor/qcom
+          u() { p="$1"; shift; for f in "$@"; do sed -i "s|//${p}|${p}|g" "$D/$f"; done; }
+
+          sed -i 's/<154>/<1537>/g' $D/dsi-panel-j1s* $D/dsi-panel-j2*
+          sed -i 's/<155>/<1544>/g' $D/dsi-panel-j3s-37-02-0a-dsc-video.dtsi
+          sed -i 's/<155>/<1545>/g' $D/dsi-panel-j11-38-08-0a-fhd-cmd.dtsi
+          sed -i 's/<155>/<1546>/g' $D/dsi-panel-k11a-38-08-0a-dsc-cmd.dtsi $D/dsi-panel-l11r-38-08-0a-dsc-cmd.dtsi
+          sed -i 's/<70>/<695>/g' $D/dsi-panel-j11-38-08-0a-fhd-cmd.dtsi $D/dsi-panel-j3s-37-02-0a-dsc-video.dtsi \
+                                  $D/dsi-panel-k11a-38-08-0a-dsc-cmd.dtsi $D/dsi-panel-l11r-38-08-0a-dsc-cmd.dtsi
+          sed -i 's/<71>/<710>/g' $D/dsi-panel-j1s* $D/dsi-panel-j2*
+
+          sed -i 's|// mi,mdss-dsi-pan-enable-smart-fps|mi,mdss-dsi-pan-enable-smart-fps|g' $D/dsi-panel*
+          sed -i 's|// mi,mdss-dsi-smart-fps-max_framerate|mi,mdss-dsi-smart-fps-max_framerate|g' $D/dsi-panel*
+          sed -i 's|// qcom,mdss-dsi-pan-enable-smart-fps|qcom,mdss-dsi-pan-enable-smart-fps|g' $D/dsi-panel*
+          sed -i 's|qcom,mdss-dsi-qsync-min-refresh-rate|//qcom,mdss-dsi-qsync-min-refresh-rate|g' $D/dsi-panel*
+
+          sed -i 's/120 90 60/120 90 60 50 30/g' $D/dsi-panel-g7a-36-02-0c-dsc-video.dtsi \
+                 $D/dsi-panel-g7a-37-02-0a-dsc-video.dtsi $D/dsi-panel-g7a-37-02-0b-dsc-video.dtsi
+          sed -i 's/144 120 90 60/144 120 90 60 50 48 30/g' $D/dsi-panel-j3s-37-02-0a-dsc-video.dtsi
+
+          u '39 00 00 00 00 00 03 51 03 FF' dsi-panel-j9-38-0a-0a-fhd-video.dtsi
+          u '39 00 00 00 00 00 03 51 0D FF' dsi-panel-j2-p2-1-38-0c-0a-dsc-cmd.dtsi
+          u '39 00 00 00 00 00 05 51 0F 8F 00 00' dsi-panel-j1s-42-02-0a-dsc-cmd.dtsi \
+            dsi-panel-j1s-42-02-0a-mp-dsc-cmd.dtsi dsi-panel-j2-mp-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-p2-1-42-02-0b-dsc-cmd.dtsi dsi-panel-j2s-mp-42-02-0a-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 03 51 00 00' dsi-panel-j2-38-0c-0a-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 03 51 03 FF' dsi-panel-j11-38-08-0a-fhd-cmd.dtsi dsi-panel-j9-38-0a-0a-fhd-video.dtsi
+          u '39 01 00 00 00 00 03 51 07 FF' dsi-panel-j1u-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-42-02-0b-dsc-cmd.dtsi dsi-panel-j2-p1-42-02-0b-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 03 51 0F FF' dsi-panel-j1u-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-42-02-0b-dsc-cmd.dtsi dsi-panel-j2-p1-42-02-0b-dsc-cmd.dtsi
+          u '39 01 00 00 00 00 05 51 07 FF 00 00' dsi-panel-j1s-42-02-0a-dsc-cmd.dtsi \
+            dsi-panel-j1s-42-02-0a-mp-dsc-cmd.dtsi dsi-panel-j2-mp-42-02-0b-dsc-cmd.dtsi \
+            dsi-panel-j2-p2-1-42-02-0b-dsc-cmd.dtsi dsi-panel-j2s-mp-42-02-0a-dsc-cmd.dtsi
+          u '39 01 00 00 01 00 03 51 03 FF' dsi-panel-j11-38-08-0a-fhd-cmd.dtsi
+          u '39 01 00 00 11 00 03 51 03 FF' dsi-panel-j2-p2-1-38-0c-0a-dsc-cmd.dtsi
+          echo "[OK] 面板 DTS 适配完成"
+
+      - name: 生成 defconfig
+        working-directory: kernel_source
+        run: |
+          set -eo pipefail
+          export LOCALVERSION=
+
+          CC_BIN=clang
+          if command -v ccache >/dev/null 2>&1; then
+            CC_BIN="ccache clang"
+            export CCACHE_DIR="$HOME/.ccache"
+            export CCACHE_COMPRESS=1
+            export CCACHE_COMPILERCHECK=content
+            export CCACHE_MAXSIZE=2G
+          fi
+
+          MAKE_ARGS=(
+            ARCH=arm64 SUBARCH=arm64 O=out
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            "CC=$CC_BIN"
+            LD=ld.lld AR=llvm-ar NM=llvm-nm
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+            HOSTCC=gcc HOSTCXX=g++
+          )
+
+          make "${MAKE_ARGS[@]}" ${DEVICE}_defconfig
+
+          # --- MIUI / HyperOS ---
+          scripts/config --file out/.config \
+            --set-str STATIC_USERMODEHELPER_PATH /system/bin/micd \
+            -e PERF_CRITICAL_RT_TASK -e SF_BINDER -e OVERLAY_FS -d DEBUG_FS \
+            -e MIGT -e MIGT_ENERGY_MODEL -e MIHW -e PACKAGE_RUNTIME_INFO \
+            -e BINDER_OPT -e KPERFEVENTS -e MILLET -e PERF_HUMANTASK \
+            -d LTO_CLANG -d LOCALVERSION_AUTO -e XIAOMI_MIUI -d MI_MEMORY_SYSFS \
+            -e TASK_DELAY_ACCT -e MIUI_ZRAM_MEMORY_TRACKING \
+            -d CONFIG_MODULE_SIG_SHA512 -d CONFIG_MODULE_SIG_HASH \
+            -e MI_FRAGMENTION -e PERF_HELPER -e BOOTUP_RECLAIM -e MI_RECLAIM -e RTMM
+
+          scripts/config --file out/.config --set-str LOCALVERSION "${KERNEL_LOCALVERSION}" -d LOCALVERSION_AUTO
+
+          # --- 网络（Android 14+ netd 必需）---
+          scripts/config --file out/.config \
+            -e NET -e INET -e IPV6 \
+            -e BPF_SYSCALL -e BPF_JIT -e CGROUP_BPF \
+            -e NET_CLS_BPF -e NET_ACT_BPF -e NET_CLS_ACT -e NET_SCH_INGRESS \
+            -e NETFILTER_XT_MATCH_BPF -e NETFILTER_XT_MATCH_OWNER \
+            -e NETFILTER_XT_TARGET_TCPMSS -e NETFILTER_XT_MATCH_TCPMSS \
+            -e INET_DIAG -e INET_UDP_DIAG -e INET_DIAG_DESTROY \
+            -e IP6_NF_IPTABLES -e IP6_NF_FILTER -e IP6_NF_MANGLE -e IP6_NF_NAT
+
+          scripts/config --file out/.config -e SECURITY_DMESG_RESTRICT
+
+          # --- KSU / Hook 方式 / KPM / SUSFS ---
+          # 注意：BakaSU 的 KSU_TRACEPOINT_HOOK / KSU_MANUAL_HOOK / KSU_SUSFS
+          # 三者是同一个 choice，只能选一个。选 KSU_SUSFS 走 inline hook 路线，
+          # 它会 include kernel/tools/inline_hook_check.mk。
+          scripts/config --file out/.config \
+            -e KSU \
+            -e KALLSYMS -e KALLSYMS_ALL -e KPM \
+            -d KSU_TRACEPOINT_HOOK \
+            -d KSU_MANUAL_HOOK \
+            -d KSU_DEBUG -d KSU_TOOLKIT_SUPPORT
+
+          scripts/config --file out/.config \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== 关键配置校验 ==="
+          MISSING=0
+          for opt in CONFIG_KSU CONFIG_KSU_SUSFS \
+                     CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT \
+                     CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SUS_MAP \
+                     CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL \
+                     CONFIG_SECURITY_SELINUX CONFIG_XIAOMI_MIUI; do
+            if grep -q "^${opt}=y" out/.config; then
+              echo "OK      ${opt}=y"
+            else
+              echo "MISSING ${opt}"
+              MISSING=1
+            fi
+          done
+          # KPM 由 patch_linux 注入，BakaSU 无此 Kconfig；有则校验，没有不报错
+          if grep -q '^# CONFIG_KPM is not set' out/.config || grep -q '^CONFIG_KPM=' out/.config; then
+            grep -E '^CONFIG_KPM' out/.config || true
+          else
+            echo "[i] CONFIG_KPM 未在 Kconfig 中声明（BakaSU 用 patch_linux 注入，正常）"
+          fi
+          [ "$MISSING" -eq 0 ] || { echo "::error::关键配置缺失"; exit 1; }
+          grep -E '^CONFIG_(KSU|LOCALVERSION)' out/.config || true
+
+      - name: 编译内核
+        working-directory: kernel_source
+        run: |
+          set -o pipefail
+          export LOCALVERSION=
+          # ccache：与 defconfig 步骤共用同一个目录与参数，命中率才高
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=3G
+          export CCACHE_COMPRESS=1
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_NOHASHDIR=1
+          ccache -z || true
+          ccache -s || true
+
+          make ARCH=arm64 SUBARCH=arm64 O=out \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            "CC=ccache clang" \
+            LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            HOSTCC=gcc HOSTCXX=g++ \
+            -j"$(nproc)" 2>&1 | tee ../build.log
+
+          test -f out/arch/arm64/boot/Image
+          REL="$(cat out/include/config/kernel.release)"
+          echo "kernel release: $REL"
+          case "$REL" in
+            *"${KERNEL_LOCALVERSION}") echo "OK 版本串" ;;
+            *) echo "::error::版本串异常: $REL"; exit 1 ;;
+          esac
+          find out/arch/arm64/boot/dts -name '*.dtb' -exec cat {} + > out/arch/arm64/boot/dtb
+          ls -la out/arch/arm64/boot/Image out/arch/arm64/boot/dtb
+          echo "=== ccache 命中统计 ==="
+          ccache -s || true
+
+      - name: 注入 KPM (patch_linux)
+        if: ${{ inputs.enable_kpm }}
+        working-directory: kernel_source/out/arch/arm64/boot
+        run: |
+          set -eo pipefail
+          curl -fsSL --retry 3 --max-time 90 "$KPM_PATCH_URL" -o patch_linux
+          chmod +x patch_linux
+          ./patch_linux
+          test -f oImage
+          mv -f oImage Image
+          rm -f patch_linux
+          ls -lh Image
+          # ARM64 Image 头校验（magic 0x644d5241）
+          python3 - <<'PY'
+          import struct
+          img = open("Image", "rb").read()
+          c0, c1, text_off, img_sz, flags, r2, r3, r4, magic, pe = struct.unpack("<IIQQQQQQII", img[:64])
+          assert magic == 0x644d5241, f"Bad ARM64 Image magic: {magic:#x}"
+          print(f"ARM64 Image OK  size={img_sz:#x}  code0={c0:#x}")
+          PY
+
+      - name: 失败诊断
+        if: failure()
+        run: |
+          test -f build.log || exit 0
+          echo "== 前 60 条 error =="
+          grep -n -E 'error:|undefined (symbol|reference)|\*\*\* ' build.log | head -60 || true
+          echo "== susfs 相关 =="
+          grep -n -i 'susfs' build.log | grep -iE 'error|warning' | head -30 || true
+
+      - name: 打包 AnyKernel3
+        run: |
+          set -eo pipefail
+          git clone --depth=1 -b kona --single-branch https://github.com/NKRLabs/AnyKernel3 anykernel
+          rm -rf anykernel/kernels
+          mkdir -p anykernel/kernels
+          cp kernel_source/out/arch/arm64/boot/Image anykernel/kernels/
+          cp kernel_source/out/arch/arm64/boot/dtb anykernel/kernels/
+          REL="$(cat kernel_source/out/include/config/kernel.release)"
+          sed -i "s|^kernel.string=.*|kernel.string=${REL} (HyperOS) BakaSU+SUSFS230+KPM|" anykernel/anykernel.sh
+          sed -i '/ui_print/ s/AOSP/HyperOS/g' anykernel/anykernel.sh
+          # dtb 必须真的写进 dtbo 分区：NKRLabs/AnyKernel3 的 anykernel.sh 里
+          # `# mv $home/kernels/dtb $home/dtb;` 默认是注释掉的，不打开就不会刷 dtb，
+          # 而我们的面板 DTS 改动全在 dtb 里 → 第一屏黑屏/重启。
+          sed -i 's|^# mv \$home/kernels/dtb \$home/dtb;|mv $home/kernels/dtb $home/dtb;|' anykernel/anykernel.sh
+          grep -n 'dtb' anykernel/anykernel.sh | head
+
+          cd anykernel
+          zip -r9 ../Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip ./* -x .git .gitignore out/ ./*.zip
+          ls -lh ../Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM
+          path: Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip
+          if-no-files-found: error
+
+      - name: 发布 Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="munch-bakasu-susfs230-${{ github.run_number }}"
+          gh release create "$TAG" Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "POCO F4 munch #${{ github.run_number }} BakaSU + SUSFS 2.3.0 + KPM" \
+            --notes "Kernel 4.19.325 (MIUI/HyperOS) + BakaSU (manual hook) + SUSFS v2.3.0 (4.19 修复版) + KPM(patch_linux)."
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs
+          path: |
+            build.log
+            kernel_source/out/.config
+            /tmp/susfs-patch.log
+          include-hidden-files: true
+          if-no-files-found: ignore
