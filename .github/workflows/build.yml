@@ -109,20 +109,17 @@ jobs:
             out-munch-${{ env.CACHE_REV }}-
             out-munch-
 
+      # ccache：key 不含 run_id，否则每次都写新 key、下次永远命不中。
+      # 用固定主 key + run_id 后缀保存（save 时 key 必须唯一，但 restore
+      # 靠 restore-keys 前缀能命中历史任一版本）。
       - name: 恢复 ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: ccache-munch-${{ env.CACHE_REV }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-munch-${{ env.CACHE_REV }}-
-
-      # 失败时也保存 ccache，下次续跑不用从头编译
-      - name: 保存 ccache (即使失败)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.ccache
-          key: ccache-munch-${{ env.CACHE_REV }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-munch-${{ env.CACHE_REV }}-latest
+          restore-keys: |
+            ccache-munch-${{ env.CACHE_REV }}-
+            ccache-munch-
 
       - name: 拉取内核源码
         run: |
@@ -361,6 +358,14 @@ jobs:
           ls -la out/arch/arm64/boot/Image out/arch/arm64/boot/dtb
           echo "=== ccache 命中统计 ==="
           ccache -s || true
+
+      # ccache 保存：主 key 用 latest（restore 会命中），另存一份带 run_id 的
+      - name: 保存 ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-munch-${{ env.CACHE_REV }}-${{ github.run_id }}
 
       - name: 保存编译产物 (out/)
         if: always()

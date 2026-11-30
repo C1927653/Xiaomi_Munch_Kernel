@@ -162,6 +162,26 @@ def main():
             print("  [ok] preinit runner 段落短路（ifneq -> ifeq (1,0)）")
         mk.write_text(t, encoding="utf-8", errors="surrogateescape")
 
+    print("=== 6) ksu_handle_devpts 符号导出")
+    # NKR 树的 drivers/tty/pty.c 里 pts_unix98_lookup() 会调用
+    # ksu_handle_devpts()，但 SukiSU builtin 把它标成 __maybe_unused，
+    # 编译器据此不生成符号 → 链接期 undefined symbol。
+    # 去掉 __maybe_unused 强制生成（函数体是 return 0 的桩）。
+    su_compat = ksu / "feature/sucompat.c"
+    if su_compat.is_file():
+        t = su_compat.read_text(encoding="utf-8", errors="surrogateescape")
+        old_decl = "int __maybe_unused ksu_handle_devpts(struct inode *inode)"
+        if old_decl in t:
+            t = t.replace(old_decl, "int ksu_handle_devpts(struct inode *inode)", 1)
+            su_compat.write_text(t, encoding="utf-8", errors="surrogateescape")
+            print("  [ok] 去掉 __maybe_unused，强制导出符号")
+        elif "int ksu_handle_devpts(struct inode *inode)" in t:
+            print("  [--] 已导出")
+        else:
+            print("  [!] 未找到 ksu_handle_devpts 定义")
+    else:
+        print(f"  [!] {su_compat} 不存在")
+
     print("=== 校验")
     ok = True
     checks = [
