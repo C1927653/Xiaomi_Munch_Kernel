@@ -121,12 +121,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="munch-sukisu-susfs230-nokpm-${{ github.run_number }}"
+          NOTES="从 out/ 缓存取已编译 Image，未做任何 KPM 注入。用于验证内核本体：SukiSU builtin + SUSFS 2.3.0 (4.19 修复版)。上一版 #17 的 kpimg 只有 16 字节、code0 被改成 b 0x2C90000 越界，崩在 console 注册前，所以第一屏全黑无日志。"
           gh release create "$TAG" Kernel-POCO-F4-munch-SukiSU-SUSFS230-NoKPM.zip \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --prerelease \
             --title "POCO F4 munch #${{ github.run_number }} SukiSU + SUSFS 2.3.0 (无 KPM)" \
-            --notes "从 out/ 缓存取已编译 Image，未做任何 KPM 注入。
-用于验证内核本体：SukiSU builtin + SUSFS 2.3.0 (4.19 修复版)。
-上一版 #17 的 kpimg 只有 16 字节、code0 被改成 b 0x2C90000 越界，
-崩在 console 注册前，所以第一屏全黑无日志。"
+            --notes "$NOTES"
