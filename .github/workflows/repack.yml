@@ -18,10 +18,6 @@ name: Repack (no KPM)
 on:
   workflow_dispatch:
     inputs:
-      out_cache_key:
-        description: '指定 out/ 缓存 key（留空则按前缀自动取最新）'
-        required: false
-        default: ''
       make_release:
         description: '是否发布 Release'
         type: boolean
@@ -47,7 +43,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: kernel_source/out
-          key: ${{ inputs.out_cache_key || format('out-munch-{0}-none', env.CACHE_REV) }}
+          key: out-munch-${{ env.CACHE_REV }}-repack
           restore-keys: |
             out-munch-${{ env.CACHE_REV }}-
             out-munch-
