@@ -134,22 +134,33 @@ def main():
     mutex_lock(&selinux_state.policy_mutex);"""),
     ])
 
-    print("=== 5) preinit runner 在 4.19 上禁用")
+    print("=== 5) preinit runner 在 4.19 上整体禁用")
+    # 光定义 KSU_NO_PREINIT 不够：
+    #   - preinit/preinit.h 会提供 inline 空实现
+    #   - ksu_main.c 在 !KSU_NO_PREINIT 时 include preinit/common/preinit.c
+    #   - 但 Makefile 的 ksu-y += preinit/preinit.o 仍会编译真正的 preinit.c
+    # 于是 ksu_preinit_init 等符号重定义。
+    # 正确做法：把 preinit 从 ksu-y 里摘掉，并让 preinit.h 走 inline 分支。
     mk = ksu / "Makefile"
     if mk.is_file():
         t = mk.read_text(encoding="utf-8", errors="surrogateescape")
-        if "KSU_NO_PREINIT" not in t.split("ccflags-y")[0]:
-            # 在 ccflags-y 第一行前插入无条件禁用
-            anchor = "ccflags-y += -I$(srctree)/security/selinux"
-            if anchor in t and "# 4.19: preinit runner 依赖" not in t:
-                t = t.replace(anchor,
-                    "# 4.19: preinit runner 依赖 struct clone_args / __NR_clone3 /\n"
-                    "# linux/mount.h，这些在 4.19 都不存在，直接禁用。\n"
-                    "ccflags-y += -DKSU_NO_PREINIT\n\n" + anchor, 1)
-                mk.write_text(t, encoding="utf-8", errors="surrogateescape")
-                print("  [ok] Makefile 加 -DKSU_NO_PREINIT")
-        else:
-            print("  [--] Makefile 已有 KSU_NO_PREINIT")
+        # a) 在文件最前面定义 KSU_NO_PREINIT（必须早于任何 ksu-y 赋值）
+        marker = "# 4.19: preinit runner 依赖 struct clone_args / __NR_clone3 / linux/mount.h，"
+        if marker not in t:
+            t = ("# 4.19: preinit runner 依赖 struct clone_args / __NR_clone3 / linux/mount.h，\n"
+                 "# 这些在 4.19 都不存在。定义 KSU_NO_PREINIT 让 preinit.h 走 inline 空实现，\n"
+                 "# 同时下面把 preinit/*.o 从 ksu-y 摘掉，避免与 ksu_main.c 里的实现重定义。\n"
+                 "ccflags-y += -DKSU_NO_PREINIT\n\n") + t
+            print("  [ok] Makefile 顶部加 -DKSU_NO_PREINIT")
+        # b) 把整个 preinit runner 段落短路：ifneq -> ifeq (1,0)
+        # 这样 ksu-y 不含 preinit.o/blob.o，runner.elf 与 blob.S 的规则
+        # 也全部不生成，preinit.h 走 inline 空实现，ksu_main.c 不 include
+        # preinit/common/preinit.c（因为定义了 KSU_NO_PREINIT）。
+        anchor = "ifneq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)"
+        if anchor in t:
+            t = t.replace(anchor, "ifeq (1,0)  # 4.19: preinit runner 整体禁用", 1)
+            print("  [ok] preinit runner 段落短路（ifneq -> ifeq (1,0)）")
+        mk.write_text(t, encoding="utf-8", errors="surrogateescape")
 
     print("=== 校验")
     ok = True
