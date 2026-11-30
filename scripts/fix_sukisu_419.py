@@ -163,24 +163,34 @@ def main():
         mk.write_text(t, encoding="utf-8", errors="surrogateescape")
 
     print("=== 6) ksu_handle_devpts 符号导出")
-    # NKR 树的 drivers/tty/pty.c 里 pts_unix98_lookup() 会调用
-    # ksu_handle_devpts()，但 SukiSU builtin 把它标成 __maybe_unused，
-    # 编译器据此不生成符号 → 链接期 undefined symbol。
-    # 去掉 __maybe_unused 强制生成（函数体是 return 0 的桩）。
-    su_compat = ksu / "feature/sucompat.c"
-    if su_compat.is_file():
-        t = su_compat.read_text(encoding="utf-8", errors="surrogateescape")
-        old_decl = "int __maybe_unused ksu_handle_devpts(struct inode *inode)"
-        if old_decl in t:
-            t = t.replace(old_decl, "int ksu_handle_devpts(struct inode *inode)", 1)
-            su_compat.write_text(t, encoding="utf-8", errors="surrogateescape")
-            print("  [ok] 去掉 __maybe_unused，强制导出符号")
-        elif "int ksu_handle_devpts(struct inode *inode)" in t:
-            print("  [--] 已导出")
+    # NKR 树的 drivers/tty/pty.c 里 pts_unix98_lookup() 调用
+    # ksu_handle_devpts()，但 SukiSU builtin 的 sucompat.c 只在
+    # `#ifdef CONFIG_KSU_SUSFS` 的 #else 分支里定义它（即未启用 SUSFS 时）。
+    # 我们开了 CONFIG_KSU_SUSFS，走 #ifdef 分支，该函数不存在
+    # → 链接期 undefined symbol。
+    # 解法：在 ksu_main.c 末尾无条件补一个桩定义（同一编译单元，
+    # 全局符号），避开 sucompat.c 的条件编译纠缠。
+    ksu_main = ksu / "ksu_main.c"
+    if ksu_main.is_file():
+        t = ksu_main.read_text(encoding="utf-8", errors="surrogateescape")
+        if "ksu_handle_devpts" not in t:
+            stub = (
+                "\n/* 4.19/NKR 适配：drivers/tty/pty.c 的 pts_unix98_lookup() 会调用\n"
+                " * ksu_handle_devpts()。SukiSU builtin 只在 !CONFIG_KSU_SUSFS 时\n"
+                " * 于 sucompat.c 定义它；我们启用 SUSFS 后该定义不参与编译，\n"
+                " * 链接期报 undefined symbol。此处无条件提供桩实现。 */\n"
+                "int ksu_handle_devpts(struct inode *inode)\n"
+                "{\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            t = t.rstrip("\n") + "\n" + stub
+            ksu_main.write_text(t, encoding="utf-8", errors="surrogateescape")
+            print("  [ok] ksu_main.c 末尾补桩定义")
         else:
-            print("  [!] 未找到 ksu_handle_devpts 定义")
+            print("  [--] ksu_main.c 已有 ksu_handle_devpts")
     else:
-        print(f"  [!] {su_compat} 不存在")
+        print(f"  [!] {ksu_main} 不存在")
 
     print("=== 校验")
     ok = True
