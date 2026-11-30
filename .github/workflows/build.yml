@@ -171,16 +171,9 @@ jobs:
           fi
           grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
 
-          # ---- 4.19 适配：SukiSU builtin 的 kernel_includes.h 无条件
-          # include <linux/static_call.h>，但该头文件是 5.10 才有的，
-          # 4.19 上直接 fatal error。SukiSU 代码里根本没用到 static_call
-          # 的任何符号（全树仅此一处 include），删掉即可。
-          if [ ! -f include/linux/static_call.h ]; then
-            echo "[i] 4.19 无 static_call.h，从 SukiSU 头文件里移除该 include"
-            sed -i '/#include <linux\/static_call.h>/d' \
-              drivers/kernelsu/kernel_includes.h
-            grep -c 'static_call' drivers/kernelsu/kernel_includes.h || true
-          fi
+      - name: SukiSU 4.19 适配
+        working-directory: kernel_source
+        run: python3 "$GITHUB_WORKSPACE/scripts/fix_sukisu_419.py" .
 
       - name: MIUI/HyperOS 面板 DTS 适配
         working-directory: kernel_source
