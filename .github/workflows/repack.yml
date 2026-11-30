@@ -69,37 +69,7 @@ jobs:
         run: |
           set -eo pipefail
           cd kernel_source/out/arch/arm64/boot
-          python3 - <<'PY'
-          import struct, sys
-          d = open("Image", "rb").read()
-          c0 = struct.unpack("<I", d[:4])[0]
-          magic = struct.unpack("<I", d[56:60])[0]
-          size = struct.unpack("<Q", d[16:24])[0]
-          print("code0      = %#x" % c0)
-          print("image_size = %#x (%d)" % (size, size))
-          print("file_size  = %d" % len(d))
-          print("magic      = %#x" % magic)
-          if magic != 0x644d5241:
-              print("::error::ARM64 Image magic 不对")
-              sys.exit(1)
-          # code0 通常是 b stext（opcode 0b000101）。若被 patch_linux 改写，
-          # 跳转目标会落在文件尾部追加区之外。
-          if (c0 >> 26) == 0b000101:
-              imm = c0 & 0x03FFFFFF
-              if imm & (1 << 25):
-                  imm -= (1 << 26)
-              tgt = imm * 4
-              print("branch target = %#x" % tgt)
-              if tgt < 0 or tgt >= len(d):
-                  print("::error::code0 跳转越界（%#x），Image 已被 patch_linux 破坏" % tgt)
-                  sys.exit(1)
-              # 正常内核 code0 跳转目标应在文件前部（stext 附近）
-              if tgt > 0x1000:
-                  print("::warn::code0 跳转目标 %#x 偏大，请确认未被注入" % tgt)
-          else:
-              print("code0 不是 b 指令（%#x），按原样接受" % c0)
-          print("[OK] Image 未被 KPM 注入")
-          PY
+          python3 -c 'import struct,sys;d=open("Image","rb").read();c0=struct.unpack("<I",d[:4])[0];m=struct.unpack("<I",d[56:60])[0];n=len(d);print("code0=%#x file=%d magic=%#x"%(c0,n,m));sys.exit(1) if m!=0x644d5241 else None;isb=(c0>>26)==0b000101;imm=c0&0x3FFFFFF;imm=imm-(1<<26) if imm&(1<<25) else imm;tgt=imm*4 if isb else -1;print("branch_target=%#x"%tgt if isb else "code0 非 b 指令，接受");bad=isb and (tgt<0 or tgt>=n);print("::error::code0 跳转越界 %#x，Image 被 patch_linux 破坏"%tgt) if bad else None;sys.exit(1) if bad else None;print("::warning::code0 目标 %#x 偏大"%tgt) if isb and tgt>0x1000 else None;print("[OK] Image 未被 KPM 注入")'
 
       - name: 取 AnyKernel3
         run: |
