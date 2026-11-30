@@ -1,14 +1,15 @@
-name: Build munch Kernel (BakaSU + SUSFS 2.3.0 + KPM)
+name: Build munch Kernel (SukiSU + SUSFS 2.3.0 + KPM)
 
 # POCO F4 / Redmi K40S (munch) · HyperOS/MIUI
 # 基线: NKRLabs/kernel_xiaomi_sm8250_mod @ android15-lineage22-mod (4.19.325)
-# Root: BakaSU (main, manual hook)  SUSFS: v2.3.0 (4.19 修复版)  KPM: patch_linux 注入
+# Root: SukiSU (builtin 分支)  SUSFS: v2.3.0 (4.19 修复版)  KPM: CONFIG_KPM + patch_linux
 #
 # 流水线要点（每一步都是必需的，顺序不能换）:
-#   1. clone 内核 -> 2. 回滚 SUSFS 1.5.7 污染 -> 3. 接入 BakaSU
-#   4. 打 SUSFS 2.3.0 4.19 补丁 -> 5. 改造 hook 为 BakaSU manual hook
-#   6. 补 BakaSU 缺的 2 个 susfs 符号 -> 7. defconfig -> 8. 编译
-#   9. patch_linux 注入 KPM -> 10. AnyKernel3 打包
+#   1. clone 内核（本身已是 SUSFS 1.5.7 + SukiSU 4.19 hooks）
+#   2. 升级 SUSFS 1.5.7 -> 2.3.0（基线还原法，实测 0 reject）
+#   3. 接入 SukiSU builtin（原生 KSU_SUSFS + KPM Kconfig）
+#   4. defconfig（开 KSU_SUSFS / KPM）-> 5. 编译
+#   6. patch_linux 注入 KPM -> 7. AnyKernel3 打包
 
 on:
   workflow_dispatch:
@@ -18,9 +19,9 @@ on:
         required: false
         default: '-NKR-Munch+'
       enable_kpm:
-        description: '注入 KPM (patch_linux) —— 警告：4.19 上用 patch_linux 改 Image 入口会导致无法开机，仅在明确需要时开启'
+        description: '注入 KPM (patch_linux + SukiSU kpimg)。与 CONFIG_KPM=y 配合，走 SukiSU 原生 KPM 通道'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -40,7 +41,7 @@ env:
   # SUSFS 2.3.0 的 4.19 修复版（JackA1ltman/NonGKI_Kernel_Build_2nd，commit 锁定）
   SUSFS_PATCH_SHA: 732feefc0d4132bc313d39d7a511b9b7bbe51ddb
   KPM_PATCH_URL: https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU_patch/main/kpm/patch_linux
-  CACHE_REV: v1-bakasu-susfs230
+  CACHE_REV: v2-sukisu-susfs230-kpm
 
 jobs:
   build:
@@ -114,82 +115,29 @@ jobs:
           test -f arch/arm64/configs/${DEVICE}_defconfig
           test -d techpack/display
 
-      - name: 剥离 SUSFS 1.5.7 内联代码
+      - name: 升级 SUSFS 1.5.7 -> 2.3.0 (4.19 修复版)
         working-directory: kernel_source
-        run: |
-          # 只删被 CONFIG_KSU_SUSFS* 宏包住的块，保留上游修复。
-          # 整份回滚会删掉 fs/super.c / mm/memory.c / kernel/kallsyms.c 上的
-          # CFI 符号清理与 ASB 安全修复 → 第一屏无限重启。
-          python3 "$GITHUB_WORKSPACE/scripts/strip_susfs.py" .
+        run: bash "$GITHUB_WORKSPACE/scripts/upgrade_susfs.sh" .
 
-          # 1.5.7 的实现文件由 2.3.0 补丁重新生成
-          rm -f fs/susfs.c fs/sus_su.c \
-                include/linux/susfs.h include/linux/susfs_def.h include/linux/sus_su.h
-          rm -f fs/dcache.c.orig fs/namei.c.orig fs/namespace.c.orig
-
-          echo "=== 校验：不应残留 SUSFS 引用 ==="
-          if grep -rn 'CONFIG_KSU_SUSFS\|susfs_task_state' \
-               fs/dcache.c fs/namei.c fs/namespace.c fs/stat.c fs/readdir.c \
-               include/linux/sched.h kernel/sys.c 2>/dev/null; then
-            echo "::error::SUSFS 1.5.7 剥离不完整"
-            exit 1
-          fi
-          echo "[OK] 剥离完成，上游修复保留"
-
-          echo "=== 关键文件行数（应保持 tip 值） ==="
-          for f in fs/namespace.c fs/namei.c fs/dcache.c kernel/kallsyms.c; do
-            printf '  %-24s %5s lines\n' "$f" "$(wc -l < "$f")"
-          done
-
-      - name: 接入 BakaSU
+      - name: 接入 SukiSU builtin
         working-directory: kernel_source
         run: |
           set -eo pipefail
           rm -rf KernelSU drivers/kernelsu
-          git clone --depth=1 https://github.com/Baka-SU/BakaSU KernelSU
-          git -C KernelSU log -1 --format='BakaSU: %h %s'
+          # builtin 分支：原生带 CONFIG_KSU_SUSFS / CONFIG_KPM Kconfig，
+          # 且自带 ksu_cred / setup_selinux / susfs_is_current_ksu_domain
+          # 的定义体，正好是 SUSFS 补丁里那些 extern 要的符号。
+          git clone --depth=1 -b builtin https://github.com/SukiSU-Ultra/SukiSU-Ultra KernelSU
+          git -C KernelSU log -1 --format='SukiSU: %h %s'
           ln -sfn ../KernelSU/kernel drivers/kernelsu
           test -f drivers/kernelsu/Kconfig
 
-          # drivers/Makefile 挂载
           grep -q 'kernelsu' drivers/Makefile || \
             printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          # drivers/Kconfig source
           if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
             sed -i 's|^endmenu$|source "drivers/kernelsu/Kconfig"\n\nendmenu|' drivers/Kconfig
           fi
           grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
-
-      - name: 打 SUSFS 2.3.0 (4.19 修复版)
-        working-directory: kernel_source
-        run: |
-          set -eo pipefail
-          curl -fsSL --retry 3 --max-time 90 \
-            "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/${SUSFS_PATCH_SHA}/Patches/Patch/susfs_patch_to_4.19.patch" \
-            -o /tmp/susfs230.patch
-          head -3 /tmp/susfs230.patch
-          grep -m1 'SUSFS_VERSION "v' /tmp/susfs230.patch || true
-
-          set +e
-          patch -p1 -N --forward --fuzz=3 < /tmp/susfs230.patch 2>&1 | tee /tmp/susfs-patch.log
-          PRC=${PIPESTATUS[0]}
-          set -e
-          REJ=$(find . -name '*.rej' | wc -l)
-          if [ "$PRC" -ne 0 ] || [ "$REJ" -ne 0 ]; then
-            echo "::error::SUSFS 补丁失败 rc=$PRC rejects=$REJ"
-            find . -name '*.rej' | while read -r r; do echo "--- $r"; head -30 "$r"; done
-            exit 1
-          fi
-          grep -m1 'SUSFS_VERSION' include/linux/susfs.h
-          grep -n 'susfs.o' fs/Makefile
-
-      - name: 改造为 BakaSU manual hook
-        working-directory: kernel_source
-        run: python3 "$GITHUB_WORKSPACE/scripts/patch_bakasu_hooks.py" .
-
-      - name: 补 BakaSU 缺的 susfs 符号
-        working-directory: kernel_source
-        run: python3 "$GITHUB_WORKSPACE/scripts/susfs_compat.py" .
 
       - name: MIUI/HyperOS 面板 DTS 适配
         working-directory: kernel_source
@@ -286,16 +234,18 @@ jobs:
 
           scripts/config --file out/.config -e SECURITY_DMESG_RESTRICT
 
-          # --- KSU / Hook 方式 / KPM / SUSFS ---
-          # 注意：BakaSU 的 KSU_TRACEPOINT_HOOK / KSU_MANUAL_HOOK / KSU_SUSFS
-          # 三者是同一个 choice，只能选一个。选 KSU_SUSFS 走 inline hook 路线，
-          # 它会 include kernel/tools/inline_hook_check.mk。
+          # --- KSU / KPM / SUSFS（SukiSU builtin 分支）---
+          # builtin 的 Kconfig 里 KSU_SUSFS 不是 choice 支，是独立 bool，
+          # 依赖 THREAD_INFO_IN_TASK（arm64 的 arch Kconfig 无条件 select，满足）。
+          # KPM 依赖 KSU && 64BIT，并 select KALLSYMS / KALLSYMS_ALL。
+          # KSU 依赖 KPROBES && EXT4_FS。
           scripts/config --file out/.config \
+            -e KPROBES -e KPROBES_ON_FTRACE \
+            -e EXT4_FS \
             -e KSU \
-            -e KALLSYMS -e KALLSYMS_ALL -e KPM \
-            -d KSU_TRACEPOINT_HOOK \
-            -d KSU_MANUAL_HOOK \
-            -d KSU_DEBUG -d KSU_TOOLKIT_SUPPORT
+            -e KPM \
+            -e KALLSYMS -e KALLSYMS_ALL \
+            -d KSU_DEBUG
 
           scripts/config --file out/.config \
             -e KSU_SUSFS \
@@ -307,8 +257,7 @@ jobs:
             -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             -e KSU_SUSFS_OPEN_REDIRECT \
             -e KSU_SUSFS_ENABLE_LOG \
-            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-            -e KSU_SUSFS_PRIORITY_UID_FILTER
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
 
           make "${MAKE_ARGS[@]}" olddefconfig
 
@@ -326,12 +275,17 @@ jobs:
               MISSING=1
             fi
           done
-          # KPM 由 patch_linux 注入，BakaSU 无此 Kconfig；有则校验，没有不报错
-          if grep -q '^# CONFIG_KPM is not set' out/.config || grep -q '^CONFIG_KPM=' out/.config; then
-            grep -E '^CONFIG_KPM' out/.config || true
+          # KPM 必须真正生效，否则 SukiSU 的 kpm 扩展拿不到 kpimg 通道
+          if grep -q '^CONFIG_KPM=y' out/.config; then
+            echo "OK      CONFIG_KPM=y"
           else
-            echo "[i] CONFIG_KPM 未在 Kconfig 中声明（BakaSU 用 patch_linux 注入，正常）"
+            echo "::error::CONFIG_KPM 未生效"
+            MISSING=1
           fi
+          # KPM 依赖项复核
+          for opt in CONFIG_KPROBES CONFIG_EXT4_FS CONFIG_64BIT; do
+            grep -q "^${opt}=y" out/.config && echo "OK      ${opt}=y" || { echo "MISSING ${opt}"; MISSING=1; }
+          done
           [ "$MISSING" -eq 0 ] || { echo "::error::关键配置缺失"; exit 1; }
           grep -E '^CONFIG_(KSU|LOCALVERSION)' out/.config || true
 
@@ -372,26 +326,29 @@ jobs:
           echo "=== ccache 命中统计 ==="
           ccache -s || true
 
-      - name: 注入 KPM (patch_linux)
+      - name: 注入 KPM (patch_linux + SukiSU kpimg)
         if: ${{ inputs.enable_kpm }}
         working-directory: kernel_source/out/arch/arm64/boot
         run: |
           set -eo pipefail
-          curl -fsSL --retry 3 --max-time 90 "$KPM_PATCH_URL" -o patch_linux
+          # patch_linux 与 kpimg 必须同源配对：SukiSU_patch 的 kpimg 头是
+          # KP1158，只有同一份 patch_linux 认得；用 KPatch-Next 的 KP2026
+          # kpimg 会因 ABI 不匹配而启动失败。
+          BASE=https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU_patch/main/kpm
+          curl -fsSL --retry 3 --max-time 180 "$BASE/patch_linux" -o patch_linux
+          curl -fsSL --retry 3 --max-time 180 "$BASE/kpimg"       -o kpimg
           chmod +x patch_linux
+
+          echo "=== kpimg 头（应为 KP1xxx）"
+          head -c 8 kpimg | xxd | head -1
+
           ./patch_linux
           test -f oImage
           mv -f oImage Image
-          rm -f patch_linux
           ls -lh Image
-          # ARM64 Image 头校验（magic 0x644d5241）
-          python3 - <<'PY'
-          import struct
-          img = open("Image", "rb").read()
-          c0, c1, text_off, img_sz, flags, r2, r3, r4, magic, pe = struct.unpack("<IIQQQQQQII", img[:64])
-          assert magic == 0x644d5241, f"Bad ARM64 Image magic: {magic:#x}"
-          print(f"ARM64 Image OK  size={img_sz:#x}  code0={c0:#x}")
-          PY
+
+          # ARM64 Image 头校验（magic 0x644d5241）+ 尺寸
+          python3 -c 'import struct; d=open("Image","rb").read(); m=struct.unpack("<I", d[56:60])[0]; assert m==0x644d5241, hex(m); sz=struct.unpack("<Q", d[16:24])[0]; c0=struct.unpack("<I", d[:4])[0]; print("ARM64 Image OK size=%#x code0=%#x file=%d" % (sz, c0, len(d)))'
 
       - name: 失败诊断
         if: failure()
@@ -411,7 +368,7 @@ jobs:
           cp kernel_source/out/arch/arm64/boot/Image anykernel/kernels/
           cp kernel_source/out/arch/arm64/boot/dtb anykernel/kernels/
           REL="$(cat kernel_source/out/include/config/kernel.release)"
-          sed -i "s|^kernel.string=.*|kernel.string=${REL} (HyperOS) BakaSU+SUSFS230+KPM|" anykernel/anykernel.sh
+          sed -i "s|^kernel.string=.*|kernel.string=${REL} (HyperOS) SukiSU+SUSFS230+KPM|" anykernel/anykernel.sh
           sed -i '/ui_print/ s/AOSP/HyperOS/g' anykernel/anykernel.sh
           # dtb 必须真的写进 dtbo 分区：NKRLabs/AnyKernel3 的 anykernel.sh 里
           # `# mv $home/kernels/dtb $home/dtb;` 默认是注释掉的，不打开就不会刷 dtb，
@@ -420,14 +377,14 @@ jobs:
           grep -n 'dtb' anykernel/anykernel.sh | head
 
           cd anykernel
-          zip -r9 ../Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip ./* -x .git .gitignore out/ ./*.zip
-          ls -lh ../Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip
+          zip -r9 ../Kernel-POCO-F4-munch-SukiSU-SUSFS230-KPM.zip ./* -x .git .gitignore out/ ./*.zip
+          ls -lh ../Kernel-POCO-F4-munch-SukiSU-SUSFS230-KPM.zip
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM
-          path: Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip
+          name: Kernel-POCO-F4-munch-SukiSU-SUSFS230-KPM
+          path: Kernel-POCO-F4-munch-SukiSU-SUSFS230-KPM.zip
           if-no-files-found: error
 
       - name: 发布 Release
@@ -435,13 +392,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="munch-bakasu-susfs230-${{ github.run_number }}"
-          gh release create "$TAG" Kernel-POCO-F4-munch-BakaSU-SUSFS230-KPM.zip \
+          TAG="munch-sukisu-susfs230-${{ github.run_number }}"
+          gh release create "$TAG" Kernel-POCO-F4-munch-SukiSU-SUSFS230-KPM.zip \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --prerelease \
-            --title "POCO F4 munch #${{ github.run_number }} BakaSU + SUSFS 2.3.0 + KPM" \
-            --notes "Kernel 4.19.325 (MIUI/HyperOS) + BakaSU (manual hook) + SUSFS v2.3.0 (4.19 修复版) + KPM(patch_linux)."
+            --title "POCO F4 munch #${{ github.run_number }} SukiSU + SUSFS 2.3.0 + KPM" \
+            --notes "Kernel 4.19.325 (MIUI/HyperOS) + SukiSU (builtin) + SUSFS v2.3.0 (4.19 修复版) + KPM(patch_linux)."
 
       - name: 失败时上传日志
         if: failure()
