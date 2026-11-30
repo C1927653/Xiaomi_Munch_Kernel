@@ -1,0 +1,166 @@
+name: Repack (no KPM)
+
+# 只做打包：从 out/ 缓存里取已编译好的 Image + dtb，不编译、不注入 KPM。
+#
+# 为什么这版一定干净：
+#   build.yml 的步骤顺序是
+#     16 编译内核 -> 17 保存 ccache -> 18 保存编译产物(out/) -> 19 注入 KPM
+#   也就是说 out/ 缓存存的是【注入 KPM 之前】的 Image，
+#   patch_linux 生成 oImage 再 mv 覆盖 Image 的动作发生在缓存保存之后。
+#
+# 上一版 #17 卡第一屏的根因就在 KPM 注入：
+#   layout kpimg: 0x2c8f000,0x10      <- kpimg 只有 16 字节（应 ~294384）
+#   kpimg version: 0 / compile time:  <- 头部没解析出来
+#   code0=0x14b24000                  <- 入口被改成 b 0x2C90000
+#   0x2C90000 落在注入区 0x2c8f000~0x2c8f090 之外 -> CPU 跳进无效内存
+#   崩在 console 注册之前 -> 第一屏全黑、dmesg 一个字都没有
+
+on:
+  workflow_dispatch:
+    inputs:
+      out_cache_key:
+        description: '指定 out/ 缓存 key（留空则按前缀自动取最新）'
+        required: false
+        default: ''
+      make_release:
+        description: '是否发布 Release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CACHE_REV: v2-sukisu-susfs230-kpm
+  DEVICE: munch
+  TZ: Asia/Shanghai
+
+jobs:
+  repack:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 恢复编译产物 (out/)
+        id: out
+        uses: actions/cache/restore@v4
+        with:
+          path: kernel_source/out
+          key: ${{ inputs.out_cache_key || format('out-munch-{0}-none', env.CACHE_REV) }}
+          restore-keys: |
+            out-munch-${{ env.CACHE_REV }}-
+            out-munch-
+
+      - name: 校验缓存内容
+        run: |
+          set -eo pipefail
+          echo "cache-hit=${{ steps.out.outputs.cache-hit }}"
+          echo "matched-key=${{ steps.out.outputs.cache-matched-key }}"
+          test -d kernel_source/out || { echo "::error::out/ 缓存未命中"; exit 1; }
+
+          IMG=kernel_source/out/arch/arm64/boot/Image
+          DTB=kernel_source/out/arch/arm64/boot/dtb
+          RELF=kernel_source/out/include/config/kernel.release
+
+          for f in "$IMG" "$DTB" "$RELF"; do
+            test -s "$f" || { echo "::error::缺少 $f"; exit 1; }
+            printf '  %-60s %10s bytes\n' "$f" "$(stat -c%s "$f")"
+          done
+          echo "kernel.release = $(cat "$RELF")"
+
+      - name: 检查 Image 是否被 KPM 注入破坏
+        run: |
+          set -eo pipefail
+          cd kernel_source/out/arch/arm64/boot
+          python3 - <<'PY'
+          import struct, sys
+          d = open("Image", "rb").read()
+          c0 = struct.unpack("<I", d[:4])[0]
+          magic = struct.unpack("<I", d[56:60])[0]
+          size = struct.unpack("<Q", d[16:24])[0]
+          print("code0      = %#x" % c0)
+          print("image_size = %#x (%d)" % (size, size))
+          print("file_size  = %d" % len(d))
+          print("magic      = %#x" % magic)
+          if magic != 0x644d5241:
+              print("::error::ARM64 Image magic 不对")
+              sys.exit(1)
+          # code0 通常是 b stext（opcode 0b000101）。若被 patch_linux 改写，
+          # 跳转目标会落在文件尾部追加区之外。
+          if (c0 >> 26) == 0b000101:
+              imm = c0 & 0x03FFFFFF
+              if imm & (1 << 25):
+                  imm -= (1 << 26)
+              tgt = imm * 4
+              print("branch target = %#x" % tgt)
+              if tgt < 0 or tgt >= len(d):
+                  print("::error::code0 跳转越界（%#x），Image 已被 patch_linux 破坏" % tgt)
+                  sys.exit(1)
+              # 正常内核 code0 跳转目标应在文件前部（stext 附近）
+              if tgt > 0x1000:
+                  print("::warn::code0 跳转目标 %#x 偏大，请确认未被注入" % tgt)
+          else:
+              print("code0 不是 b 指令（%#x），按原样接受" % c0)
+          print("[OK] Image 未被 KPM 注入")
+          PY
+
+      - name: 取 AnyKernel3
+        run: |
+          set -eo pipefail
+          if [ -d anykernel/.git ]; then
+            cd anykernel && git fetch --depth=1 origin kona -q && git reset --hard -q FETCH_HEAD && cd ..
+          else
+            git clone --depth=1 -b kona --single-branch \
+              https://github.com/NKRLabs/AnyKernel3 anykernel
+          fi
+          ls anykernel/anykernel.sh
+
+      - name: 打包 AnyKernel3
+        run: |
+          set -eo pipefail
+          rm -rf anykernel/kernels
+          mkdir -p anykernel/kernels
+          cp kernel_source/out/arch/arm64/boot/Image anykernel/kernels/
+          cp kernel_source/out/arch/arm64/boot/dtb   anykernel/kernels/
+          REL="$(cat kernel_source/out/include/config/kernel.release)"
+
+          sed -i "s|^kernel.string=.*|kernel.string=${REL} (HyperOS) SukiSU+SUSFS230|" anykernel/anykernel.sh
+          sed -i '/ui_print/ s/AOSP/HyperOS/g' anykernel/anykernel.sh
+
+          # dtb 必须真的写进 dtbo 分区：NKRLabs/AnyKernel3 的 anykernel.sh 里
+          # `# mv $home/kernels/dtb $home/dtb;` 默认注释掉，不打开就不刷 dtb，
+          # 而面板 DTS 改动全在 dtb 里 → 第一屏黑屏。
+          sed -i 's|^# mv \$home/kernels/dtb \$home/dtb;|mv $home/kernels/dtb $home/dtb;|' anykernel/anykernel.sh
+          echo "=== dtb 相关行 ==="
+          grep -n 'dtb' anykernel/anykernel.sh | head
+
+          ZIP=Kernel-POCO-F4-munch-SukiSU-SUSFS230-NoKPM.zip
+          cd anykernel
+          zip -r9 "../$ZIP" ./* -x .git .gitignore out/ ./*.zip
+          cd ..
+          ls -lh "$ZIP"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel-POCO-F4-munch-SukiSU-SUSFS230-NoKPM
+          path: Kernel-POCO-F4-munch-SukiSU-SUSFS230-NoKPM.zip
+          if-no-files-found: error
+
+      - name: 发布 Release
+        if: ${{ inputs.make_release }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="munch-sukisu-susfs230-nokpm-${{ github.run_number }}"
+          gh release create "$TAG" Kernel-POCO-F4-munch-SukiSU-SUSFS230-NoKPM.zip \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "POCO F4 munch #${{ github.run_number }} SukiSU + SUSFS 2.3.0 (无 KPM)" \
+            --notes "从 out/ 缓存取已编译 Image，未做任何 KPM 注入。
+用于验证内核本体：SukiSU builtin + SUSFS 2.3.0 (4.19 修复版)。
+上一版 #17 的 kpimg 只有 16 字节、code0 被改成 b 0x2C90000 越界，
+崩在 console 注册前，所以第一屏全黑无日志。"
