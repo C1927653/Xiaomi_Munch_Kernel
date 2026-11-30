@@ -43,11 +43,11 @@ PATCH=/tmp/susfs24.patch
 # SukiSU hook 落点：这些文件保留 HEAD 版，绝不能被 2b79d7cc 覆盖
 KSU_FILES="fs/exec.c fs/open.c fs/read_write.c drivers/input/input.c drivers/tty/pty.c fs/devpts/inode.c"
 
-echo "=== [1/6] 下载 SUSFS 2.4.0 (4.19 修复版)"
+echo "=== [1/8] 下载 SUSFS 2.3.0 (4.19 修复版)"
 curl -fsSL --retry 3 --max-time 180 "$PATCH_URL" -o "$PATCH"
 wc -l "$PATCH"
 
-echo "=== [2/6] 备份 SukiSU hook 文件（保留 HEAD 版）"
+echo "=== [2/8] 备份 SukiSU hook 文件（保留 HEAD 版）"
 BK=/tmp/ksu-hooks-backup
 rm -rf "$BK"; mkdir -p "$BK"
 for f in $KSU_FILES drivers/input/input.c drivers/tty/pty.c fs/devpts/inode.c; do
@@ -59,12 +59,12 @@ done
 mkdir -p "$BK/kernel" && cp kernel/kallsyms.c "$BK/kernel/kallsyms.c"
 echo "  备份 $(find "$BK" -type f | wc -l) 个文件到 $BK"
 
-echo "=== [3/6] 移除 1.5.7 实现文件（2.4.0 补丁以 new file 重建）"
+echo "=== [3/8] 移除 1.5.7 实现文件（补丁以 new file 重建）"
 rm -f fs/susfs.c fs/sus_su.c \
       include/linux/susfs.h include/linux/susfs_def.h include/linux/sus_su.h \
       fs/*.orig include/linux/*.orig
 
-echo "=== [4/6] 还原基线 + 特殊处理 kernel/kallsyms.c"
+echo "=== [4/8] 还原基线 + 特殊处理 kernel/kallsyms.c"
 FILES=$(grep '^+++ b/' "$PATCH" | sed 's|^+++ b/||')
 echo "$FILES" | while read -r f; do
     [ -n "$f" ] || continue
@@ -84,7 +84,37 @@ echo "$FILES" | while read -r f; do
     printf '  base  %-28s %6s lines\n' "$f" "$(wc -l < "$f")"
 done
 
-echo "=== [5/6] 应用 SUSFS 2.3.0 补丁"
+echo "=== [5/8] 剥离 1.5.7 独有的 SUSFS 代码（2.3.0 补丁不碰的文件）"
+# 有 6 个文件在 1.5.7 带 SUSFS 代码，2.3.0 补丁却完全不管它们：
+#   fs/dcache.c           -> INODE_STATE_SUS_PATH / susfs_task_state
+#   fs/overlayfs/{inode,readdir,super}.c
+#   include/linux/mount.h
+#   include/linux/sched.h -> susfs_task_state 字段
+# 不剥离就会报 undeclared identifier。这几个文件在 2b79d7cc 之后
+# 没被上游改过（只有 1.5.7 那个提交碰），所以直接回滚到基线是安全的。
+STRIP_FILES="fs/dcache.c fs/overlayfs/inode.c fs/overlayfs/readdir.c fs/overlayfs/super.c include/linux/mount.h include/linux/sched.h"
+for f in $STRIP_FILES; do
+    if [ -f "$f" ]; then
+        curl -fsSL --retry 3 --max-time 120 "$KREPO/raw/$SUSFS_BASE/$f" -o "$f"
+        printf '  revert %-30s %6s lines\n' "$f" "$(wc -l < "$f")"
+    fi
+done
+# drivers/Kconfig 在 2b79d7cc 之后被 1b273307 删掉了 kernelsu 那行，
+# 回滚到基线反而会把 source "drivers/kernelsu/Kconfig" 加回来。
+# 不用动，后面接 SukiSU 时会自己补。
+
+# 校验：不应再有 1.5.7 的 SUSFS 残留
+BAD=0
+for f in $STRIP_FILES; do
+    if grep -qE 'CONFIG_KSU_SUSFS|INODE_STATE_SUS_PATH|susfs_task_state|susfs_starts_with' "$f" 2>/dev/null; then
+        echo "::error::$f 仍有 1.5.7 SUSFS 残留"
+        BAD=1
+    fi
+done
+[ "$BAD" -eq 0 ] || exit 1
+echo "  [OK] 1.5.7 残留已清"
+
+echo "=== [6/8] 应用 SUSFS 2.3.0 补丁"
 # 先从完整补丁里剔除 kernel/kallsyms.c（它单独处理）
 python3 - <<'PY'
 import re, pathlib
@@ -116,7 +146,7 @@ fi
 grep -m1 'SUSFS_VERSION "' include/linux/susfs.h
 grep -n 'susfs.o' fs/Makefile
 
-echo "=== [6/7] 补 fs/stat.c 缺失的 susfs_def.h include"
+echo "=== [7/8] 补 fs/stat.c 缺失的 susfs_def.h include"
 # 2.3.0 补丁自身的疵漏：fs/stat.c 的 hunk 用了 susfs_def.h 里的
 # STATX_SUS_KSTAT / susfs_is_current_app_uid，却忘了加 include
 # （namespace.c 和 readdir.c 的 hunk 都带了）。缺它会报：
@@ -139,7 +169,7 @@ print("  [ok] fs/stat.c 补上 susfs_def.h")
 PY
 
 # 全树复查：用了 susfs_def.h 符号却没 include 的文件
-echo "=== [7/7] 复查 include 完整性"
+echo "=== [8/8] 复查 include 完整性"
 BAD=0
 for f in $(grep '^+++ b/' "$PATCH" | sed 's|^+++ b/||' | grep -vE 'susfs\.c|susfs\.h|susfs_def\.h'); do
     [ -f "$f" ] || continue

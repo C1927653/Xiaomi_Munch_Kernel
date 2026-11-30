@@ -79,12 +79,35 @@ jobs:
           export PATH="$TC:$PATH"
           clang --version | head -1
 
+      # 内核源码缓存：key 不含 CACHE_REV，跨改动复用，避免每次重克隆
       - name: 缓存内核源码
         id: ksrc-cache
         uses: actions/cache@v4
         with:
           path: kernel_source
-          key: ksrc-sm8250-${{ env.KERNEL_BRANCH }}-${{ env.CACHE_REV }}
+          key: ksrc-sm8250-${{ env.KERNEL_BRANCH }}-v3
+          restore-keys: |
+            ksrc-sm8250-${{ env.KERNEL_BRANCH }}-
+
+      # 每次跑完都存一份（含增量），下次直接接上
+      - name: 保存内核源码缓存
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: kernel_source
+          key: ksrc-sm8250-${{ env.KERNEL_BRANCH }}-v3-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # 编译产物缓存：out/ 里有 30 万+ 个 .o，命中就能跳过绝大部分编译。
+      # 源码改动会让 make 只重编受影响的部分（增量编译）。
+      - name: 恢复编译产物 (out/)
+        id: out-cache
+        uses: actions/cache@v4
+        with:
+          path: kernel_source/out
+          key: out-munch-${{ env.CACHE_REV }}-${{ github.sha }}
+          restore-keys: |
+            out-munch-${{ env.CACHE_REV }}-
+            out-munch-
 
       - name: 恢复 ccache
         uses: actions/cache@v4
@@ -105,11 +128,20 @@ jobs:
         run: |
           set -eo pipefail
           if [ ! -d kernel_source/.git ]; then
+            echo "[i] 缓存未命中，克隆内核源码"
             git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel_source
+          else
+            echo "[i] 缓存命中，增量更新（不重新克隆）"
+            cd kernel_source
+            git remote set-url origin "$KERNEL_REPO" || true
+            git fetch --depth=1 origin "$KERNEL_BRANCH" -q || true
+            git reset --hard -q FETCH_HEAD 2>/dev/null || git reset --hard -q
+            cd ..
           fi
           cd kernel_source
-          git reset --hard -q
-          git clean -xdfq -e out
+          # 只清源码侧改动，保留 out/ 编译产物做增量编译
+          git checkout -q -- . 2>/dev/null || true
+          git clean -xdfq -e out -e .git
           git log -1 --format='source: %h %s'
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' Makefile
           test -f arch/arm64/configs/${DEVICE}_defconfig
@@ -138,6 +170,17 @@ jobs:
             sed -i 's|^endmenu$|source "drivers/kernelsu/Kconfig"\n\nendmenu|' drivers/Kconfig
           fi
           grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
+
+          # ---- 4.19 适配：SukiSU builtin 的 kernel_includes.h 无条件
+          # include <linux/static_call.h>，但该头文件是 5.10 才有的，
+          # 4.19 上直接 fatal error。SukiSU 代码里根本没用到 static_call
+          # 的任何符号（全树仅此一处 include），删掉即可。
+          if [ ! -f include/linux/static_call.h ]; then
+            echo "[i] 4.19 无 static_call.h，从 SukiSU 头文件里移除该 include"
+            sed -i '/#include <linux\/static_call.h>/d' \
+              drivers/kernelsu/kernel_includes.h
+            grep -c 'static_call' drivers/kernelsu/kernel_includes.h || true
+          fi
 
       - name: MIUI/HyperOS 面板 DTS 适配
         working-directory: kernel_source
@@ -325,6 +368,13 @@ jobs:
           ls -la out/arch/arm64/boot/Image out/arch/arm64/boot/dtb
           echo "=== ccache 命中统计 ==="
           ccache -s || true
+
+      - name: 保存编译产物 (out/)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: kernel_source/out
+          key: out-munch-${{ env.CACHE_REV }}-${{ github.sha }}
 
       - name: 注入 KPM (patch_linux + SukiSU kpimg)
         if: ${{ inputs.enable_kpm }}
