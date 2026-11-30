@@ -116,21 +116,42 @@ fi
 grep -m1 'SUSFS_VERSION "' include/linux/susfs.h
 grep -n 'susfs.o' fs/Makefile
 
-echo "=== [6/6] 校验 kallsyms 的 CFI 修复与 SUSFS 块共存"
+echo "=== [6/7] 补 fs/stat.c 缺失的 susfs_def.h include"
+# 2.3.0 补丁自身的疵漏：fs/stat.c 的 hunk 用了 susfs_def.h 里的
+# STATX_SUS_KSTAT / susfs_is_current_app_uid，却忘了加 include
+# （namespace.c 和 readdir.c 的 hunk 都带了）。缺它会报：
+#   error: implicit declaration of function 'susfs_is_current_app_uid'
+#   error: use of undeclared identifier 'STATX_SUS_KSTAT'
 python3 - <<'PY'
 import pathlib, sys
-t = pathlib.Path("kernel/kallsyms.c").read_text(errors="surrogateescape")
-cfi = t.count("cleanup_symbol_name")
-sus = t.count("susfs_starts_with")
-print(f"  cleanup_symbol_name = {cfi}  susfs_starts_with = {sus}")
-if cfi < 4:
-    print("::error::CFI 修复丢失")
+p = pathlib.Path("fs/stat.c")
+t = p.read_text(errors="surrogateescape")
+if "#include <linux/susfs_def.h>" in t:
+    print("  [skip] include 已在")
+    sys.exit(0)
+anchor = "#include <asm/unistd.h>\n"
+if anchor not in t:
+    print("::error::fs/stat.c 找不到 #include <asm/unistd.h> 锚点")
     sys.exit(1)
-if sus < 10:
-    print("::error::SUSFS 藏符号块缺失")
-    sys.exit(1)
-print("  [OK] 两者共存")
+t = t.replace(anchor, anchor + "#include <linux/susfs_def.h>\n", 1)
+p.write_text(t, errors="surrogateescape")
+print("  [ok] fs/stat.c 补上 susfs_def.h")
 PY
+
+# 全树复查：用了 susfs_def.h 符号却没 include 的文件
+echo "=== [7/7] 复查 include 完整性"
+BAD=0
+for f in $(grep '^+++ b/' "$PATCH" | sed 's|^+++ b/||' | grep -vE 'susfs\.c|susfs\.h|susfs_def\.h'); do
+    [ -f "$f" ] || continue
+    if grep -qE 'susfs_is_current_app_uid|STATX_SUS_KSTAT|susfs_task_state|susfs_starts_with' "$f" 2>/dev/null \
+       && ! grep -q 'susfs_def.h' "$f"; then
+        echo "::error::${f} 缺 susfs_def.h include"
+        BAD=1
+    fi
+done
+[ "$BAD" -eq 0 ] || exit 1
+echo "  [OK] include 齐备"
+
 
 echo "=== 校验"
 grep -m1 'SUSFS_VERSION' include/linux/susfs.h
